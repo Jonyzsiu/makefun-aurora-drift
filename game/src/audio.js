@@ -1,98 +1,112 @@
-// Aurora Drift — all sound is synthesised live with WebAudio: no audio
-// files, no network. A tiny square/triangle blip kit plus a slow arpeggio
-// that drifts with the wave number. Created lazily on the first user gesture
-// (browsers block audio before that) and silent when muted or unavailable.
+// Sound for Aurora Drift: every effect is synthesised with WebAudio, no
+// audio files and no network. The context is created on the first gesture
+// (browsers stay silent until then) and every effect is wrapped so a missing
+// or blocked audio device can never break the game.
 
-export function makeAudio() {
-  let ctx = null;
-  let master = null;
-  let muted = false;
-  let musicTimer = null;
-  let musicStep = 0;
+export function createSound() {
+  let context = null;
+  let bus = null;
+  let silenced = false;
 
-  // A minor-pentatonic ladder the arpeggio walks; the wave shifts its root.
-  const SCALE = [0, 3, 5, 7, 10, 12, 15, 17, 19, 22, 24];
-
-  function ensure() {
-    if (ctx) return true;
+  function open() {
+    if (context) return true;
     try {
-      const AudioContext = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContext) return false;
-      ctx = new AudioContext();
-      master = ctx.createGain();
-      master.gain.value = 0.35;
-      master.connect(ctx.destination);
+      const Ctor = window.AudioContext || window.webkitAudioContext;
+      if (!Ctor) return false;
+      context = new Ctor();
+      bus = context.createGain();
+      bus.gain.value = 0.32;
+      bus.connect(context.destination);
     } catch {
       return false;
     }
     return true;
   }
 
-  function tone(freq, seconds, type, volume, when = 0) {
-    if (!ctx || muted) return;
+  function blip(freq, span, shape, loud, slideTo) {
+    if (!context || silenced) return;
     try {
-      const start = ctx.currentTime + when;
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = type;
-      osc.frequency.value = freq;
-      gain.gain.setValueAtTime(volume, start);
-      gain.gain.exponentialRampToValueAtTime(0.0001, start + seconds);
-      osc.connect(gain);
-      gain.connect(master);
-      osc.start(start);
-      osc.stop(start + seconds + 0.02);
+      const at = context.currentTime;
+      const osc = context.createOscillator();
+      const amp = context.createGain();
+      osc.type = shape;
+      osc.frequency.setValueAtTime(freq, at);
+      if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(1, slideTo), at + span);
+      amp.gain.setValueAtTime(loud, at);
+      amp.gain.exponentialRampToValueAtTime(0.0001, at + span);
+      osc.connect(amp);
+      amp.connect(bus);
+      osc.start(at);
+      osc.stop(at + span + 0.03);
     } catch {
       // Sound is garnish: never let it break the game.
     }
   }
 
-  function startMusic(wave) {
-    if (!ctx || musicTimer) return;
-    const root = 220 * Math.pow(2, ((wave - 1) % 4) / 12);
-    musicTimer = window.setInterval(() => {
-      if (muted) return;
-      const step = SCALE[musicStep % SCALE.length];
-      musicStep += 1;
-      tone(root * Math.pow(2, step / 12), 0.5, 'triangle', 0.05);
-      if (musicStep % 4 === 0) tone(root / 2, 0.9, 'sine', 0.06);
-    }, 320);
+  function crash(span, loud) {
+    if (!context || silenced) return;
+    try {
+      const at = context.currentTime;
+      const len = Math.max(1, Math.floor(context.sampleRate * span));
+      const buffer = context.createBuffer(1, len, context.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < len; i += 1) {
+        data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      }
+      const src = context.createBufferSource();
+      src.buffer = buffer;
+      const amp = context.createGain();
+      amp.gain.setValueAtTime(loud, at);
+      amp.gain.exponentialRampToValueAtTime(0.0001, at + span);
+      const tone = context.createBiquadFilter();
+      tone.type = 'lowpass';
+      tone.frequency.value = 900;
+      src.connect(tone);
+      tone.connect(amp);
+      amp.connect(bus);
+      src.start(at);
+    } catch {
+      // Sound is garnish: never let it break the game.
+    }
   }
 
   return {
-    // Call from any user gesture; also starts the music bed.
-    unlock(wave = 1) {
-      if (!ensure()) return;
-      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-      startMusic(wave);
+    // Call from any gesture so later effects have a live context.
+    wake() {
+      if (!open()) return;
+      if (context.state === 'suspended') context.resume().catch(() => {});
     },
-    setMuted(value) {
-      muted = value;
+    setSilenced(value) {
+      silenced = value;
     },
-    get isMuted() {
-      return muted;
+    get silenced() {
+      return silenced;
     },
-    pickup(chain) {
-      const base = 660 * Math.pow(2, (chain - 1) * 2 / 12);
-      tone(base, 0.12, 'sine', 0.18);
-      tone(base * 1.5, 0.16, 'sine', 0.12, 0.05);
+    shoot() {
+      blip(880, 0.08, 'square', 0.05, 320);
     },
-    graze() {
-      tone(1180, 0.07, 'square', 0.06);
+    burst(big) {
+      crash(big ? 0.5 : 0.28, big ? 0.3 : 0.18);
+      blip(big ? 160 : 220, 0.25, 'sawtooth', 0.12, 55);
     },
-    dash() {
-      tone(300, 0.18, 'sawtooth', 0.1);
-      tone(520, 0.2, 'sawtooth', 0.07, 0.04);
+    orb(combo) {
+      const root = 620 * Math.pow(2, Math.min(combo, 8) / 12);
+      blip(root, 0.1, 'sine', 0.16);
+      blip(root * 1.5, 0.14, 'sine', 0.1);
     },
-    hit() {
-      tone(140, 0.3, 'sawtooth', 0.22);
-      tone(70, 0.4, 'square', 0.16, 0.05);
+    shield() {
+      blip(392, 0.14, 'triangle', 0.14);
+      blip(587, 0.2, 'triangle', 0.12);
     },
-    waveClear() {
-      [523, 659, 784, 1047].forEach((freq, i) => tone(freq, 0.25, 'triangle', 0.14, i * 0.09));
+    hurt() {
+      blip(150, 0.3, 'sawtooth', 0.2, 60);
+      crash(0.25, 0.22);
     },
-    gameOver() {
-      [392, 330, 262, 196].forEach((freq, i) => tone(freq, 0.4, 'triangle', 0.14, i * 0.16));
+    level() {
+      [523, 659, 784].forEach((f) => blip(f, 0.22, 'triangle', 0.12));
+    },
+    over() {
+      [392, 311, 233, 175].forEach((f) => blip(f, 0.38, 'triangle', 0.13));
     },
   };
 }

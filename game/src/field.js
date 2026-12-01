@@ -1,253 +1,398 @@
-// Aurora Drift — the playfield: the skiff, the motes you collect, the rocks
-// you dodge, and the particles that make every pickup and hit feel real.
-// All motion is stepped in fixed 1/60s ticks, so the sim is deterministic:
-// same seed plus same inputs always replays the same field.
+// Aurora Drift — the world: the dart-ship, the asteroid belt, the bolts it
+// fires, the aurora orbs and shield cells drifting down, and the sparks and
+// floating score notes that mark every hit. Everything advances in fixed
+// 1/60 s ticks from one seeded stream, so the same seed and the same inputs
+// always replay the same belt.
 
-import { CONFIG as C } from './config.js';
+import {
+  FIELD_W, FIELD_H, TICK, SHIP_TUNING, BOLT_TUNING, ROCK_TUNING,
+  ORB_TUNING, GIFT_TUNING, RULES,
+} from './config.js';
 
-export function makeField(rng) {
-  const field = {
-    player: null,
-    motes: [],
+function circleHit(ax, ay, ar, bx, by, br) {
+  const dx = ax - bx;
+  const dy = ay - by;
+  const reach = ar + br;
+  return dx * dx + dy * dy < reach * reach;
+}
+
+export function createWorld(rng) {
+  const world = {
+    ship: null,
     rocks: [],
-    particles: [],
-    popups: [],
-    wave: 1,
-    waveMotesCollected: 0,
-    waveBanner: 0,
-    waveBannerText: '',
+    bolts: [],
+    orbs: [],
+    gifts: [],
+    sparks: [],
+    notes: [],
+    stars: [],
+    clock: 0,
+    rockTimer: 0,
+    orbTimer: 0,
+    giftTimer: 0,
     shake: 0,
-    time: 0,
-
-    reset() {
-      this.player = {
-        x: C.VIEW_W / 2, y: C.VIEW_H - 110,
-        vx: 0, vy: 0, angle: -Math.PI / 2,
-        invuln: C.RESPAWN_SAFE_SECONDS,
-        dashTime: 0, dashCooldown: 0, dashDirX: 0, dashDirY: -1,
-        trail: [],
-      };
-      this.motes = [];
-      this.rocks = [];
-      this.particles = [];
-      this.popups = [];
-      this.wave = 1;
-      this.waveMotesCollected = 0;
-      this.waveBanner = 0;
-      this.shake = 0;
-      this.time = 0;
-      this.spawnWave(1);
-    },
-
-    // Lay out one wave: motes to collect and rocks to dodge, all placed by
-    // the seeded stream. Rocks drift in from the top and right edges.
-    spawnWave(wave) {
-      const speed = 1 + (wave - 1) * 0.08;
-      const rockCount = Math.min(
-        C.ROCK_BASE_COUNT + (wave - 1) * C.ROCK_PER_WAVE,
-        C.ROCK_MAX_COUNT,
-      );
-      for (let i = 0; i < C.MOTES_PER_WAVE; i++) {
-        this.motes.push({
-          x: rng.range(50, C.VIEW_W - 50),
-          y: rng.range(60, C.VIEW_H - 180),
-          phase: rng.range(0, Math.PI * 2),
-          wobble: rng.range(0.6, 1.6),
-          drift: rng.range(C.MOTE_DRIFT_MIN, C.MOTE_DRIFT_MAX) * speed,
-          hue: rng.pick([48, 190, 320]),
-          taken: false,
-        });
-      }
-      for (let i = 0; i < rockCount; i++) {
-        const fromTop = rng.next() < 0.6;
-        const spinner = rng.next() < C.SPINNER_FRACTION;
-        this.rocks.push({
-          x: fromTop ? rng.range(30, C.VIEW_W - 30) : C.VIEW_W + 30,
-          y: fromTop ? -30 : rng.range(80, C.VIEW_H - 120),
-          vx: fromTop
-            ? rng.range(-30, 30)
-            : -rng.range(C.ROCK_SPEED_MIN, C.ROCK_SPEED_MAX) * speed,
-          vy: fromTop
-            ? rng.range(C.ROCK_SPEED_MIN, C.ROCK_SPEED_MAX) * speed
-            : rng.range(-20, 20),
-          radius: rng.range(C.ROCK_RADIUS_MIN, C.ROCK_RADIUS_MAX),
-          spin: rng.range(-1.6, 1.6),
-          angle: rng.range(0, Math.PI * 2),
-          spinner,
-          wobblePhase: rng.range(0, Math.PI * 2),
-          wobbleSpeed: rng.range(1.2, 2.6),
-          grazed: false,
-        });
-      }
-    },
-
-    burst(x, y, color, count, speed = 160) {
-      for (let i = 0; i < count; i++) {
-        const angle = rng.range(0, Math.PI * 2);
-        const v = rng.range(speed * 0.3, speed);
-        this.particles.push({
-          x, y,
-          vx: Math.cos(angle) * v, vy: Math.sin(angle) * v,
-          life: rng.range(0.35, 0.8), maxLife: 0.8,
-          color, size: rng.range(1.5, 4),
-        });
-      }
-    },
-
-    popup(x, y, text, color) {
-      this.popups.push({ x, y, text, color, life: 1.0 });
-    },
-
-    // One fixed tick of the world. Returns events the main loop turns into
-    // score, sound and state changes: { picked, grazed, hit, waveClear, dash }.
-    step(steer, pointer, pointerActive, dashPressed) {
-      const dt = 1 / 60;
-      const events = { picked: 0, grazed: 0, hit: false, waveClear: false, dash: false };
-      const p = this.player;
-      this.time += dt;
-      if (this.shake > 0) this.shake = Math.max(0, this.shake - dt);
-      if (this.waveBanner > 0) this.waveBanner -= dt;
-
-      // --- steering: keys, or chase the pointer when the mouse is in play.
-      let ax = 0;
-      let ay = 0;
-      if (steer.x !== 0 || steer.y !== 0) {
-        ax = steer.x * C.PLAYER_ACCEL;
-        ay = steer.y * C.PLAYER_ACCEL;
-      } else if (pointerActive) {
-        const dx = pointer.x - p.x;
-        const dy = pointer.y - p.y;
-        const dist = Math.hypot(dx, dy);
-        if (dist > 8) {
-          const pull = Math.min(1, dist / 120) * C.PLAYER_ACCEL;
-          ax = (dx / dist) * pull;
-          ay = (dy / dist) * pull;
-        }
-      }
-
-      // --- dash: a burst in the current facing, with a cooldown.
-      if (dashPressed && p.dashCooldown <= 0 && p.dashTime <= 0) {
-        const dirX = ax !== 0 || ay !== 0
-          ? ax / Math.hypot(ax, ay)
-          : Math.cos(p.angle);
-        const dirY = ax !== 0 || ay !== 0
-          ? ay / Math.hypot(ax, ay)
-          : Math.sin(p.angle);
-        p.dashDirX = dirX;
-        p.dashDirY = dirY;
-        p.dashTime = C.DASH_SECONDS;
-        p.dashCooldown = C.DASH_COOLDOWN_SECONDS + C.DASH_SECONDS;
-        p.invuln = Math.max(p.invuln, C.DASH_INVULN_SECONDS);
-        this.burst(p.x, p.y, '#7df9ff', 10, 120);
-        events.dash = true;
-      }
-      if (p.dashCooldown > 0) p.dashCooldown -= dt;
-
-      if (p.dashTime > 0) {
-        p.dashTime -= dt;
-        p.vx = p.dashDirX * C.DASH_SPEED;
-        p.vy = p.dashDirY * C.DASH_SPEED;
-      } else {
-        p.vx += ax * dt;
-        p.vy += ay * dt;
-        const drag = Math.max(0, 1 - C.PLAYER_DRAG * dt);
-        p.vx *= drag;
-        p.vy *= drag;
-        const speed = Math.hypot(p.vx, p.vy);
-        if (speed > C.PLAYER_MAX_SPEED) {
-          p.vx = (p.vx / speed) * C.PLAYER_MAX_SPEED;
-          p.vy = (p.vy / speed) * C.PLAYER_MAX_SPEED;
-        }
-      }
-      p.x = Math.min(C.VIEW_W - C.PLAYER_RADIUS, Math.max(C.PLAYER_RADIUS, p.x + p.vx * dt));
-      p.y = Math.min(C.VIEW_H - C.PLAYER_RADIUS, Math.max(C.PLAYER_RADIUS, p.y + p.vy * dt));
-      if (Math.hypot(p.vx, p.vy) > 20) p.angle = Math.atan2(p.vy, p.vx);
-      if (p.invuln > 0) p.invuln -= dt;
-
-      // Trail: the skiff's light wake, kept short.
-      p.trail.push({ x: p.x, y: p.y });
-      if (p.trail.length > 14) p.trail.shift();
-
-      // --- motes drift and bob; collecting one pays the chain multiplier.
-      for (const mote of this.motes) {
-        if (mote.taken) continue;
-        mote.y += mote.drift * dt * 0.2;
-        mote.phase += dt * mote.wobble;
-        if (mote.y > C.VIEW_H + 20) {
-          mote.y = -20;
-          mote.x = rng.range(50, C.VIEW_W - 50);
-        }
-        const dx = p.x - mote.x;
-        const dy = p.y - (mote.y + Math.sin(mote.phase) * 8);
-        if (Math.hypot(dx, dy) < C.PLAYER_RADIUS + C.MOTE_RADIUS + 4) {
-          mote.taken = true;
-          events.picked += 1;
-          this.waveMotesCollected += 1;
-          this.burst(mote.x, mote.y, '#ffd76a', 12, 140);
-        }
-      }
-      this.motes = this.motes.filter((m) => !m.taken);
-
-      // --- wave complete: every mote gathered, bonus and a fresh wave.
-      if (this.waveMotesCollected >= C.MOTES_PER_WAVE) {
-        events.waveClear = true;
-        this.wave += 1;
-        this.waveMotesCollected = 0;
-        this.waveBanner = C.WAVE_BANNER_SECONDS;
-        this.waveBannerText = `WAVE ${this.wave}`;
-        this.spawnWave(this.wave);
-      }
-
-      // --- rocks drift, spin, and (spinners) weave. A touch ends a life.
-      for (const rock of this.rocks) {
-        rock.x += rock.vx * dt;
-        rock.y += rock.vy * dt;
-        rock.angle += rock.spin * dt;
-        if (rock.spinner) {
-          rock.wobblePhase += rock.wobbleSpeed * dt;
-          rock.x += Math.sin(rock.wobblePhase) * 34 * dt;
-        }
-        if (rock.x < -50 || rock.x > C.VIEW_W + 60 || rock.y > C.VIEW_H + 60) {
-          const fromTop = rng.next() < 0.6;
-          rock.x = fromTop ? rng.range(30, C.VIEW_W - 30) : C.VIEW_W + 30;
-          rock.y = fromTop ? -30 : rng.range(80, C.VIEW_H - 120);
-          rock.grazed = false;
-        }
-        const dist = Math.hypot(p.x - rock.x, p.y - rock.y);
-        if (p.invuln <= 0 && dist < C.PLAYER_RADIUS + rock.radius - 2) {
-          events.hit = true;
-          this.shake = C.SHAKE_SECONDS;
-          this.burst(p.x, p.y, '#ff5d7a', C.PARTICLE_BURST, 260);
-          p.invuln = C.HIT_INVULN_SECONDS;
-          p.x = C.VIEW_W / 2;
-          p.y = C.VIEW_H - 110;
-          p.vx = 0;
-          p.vy = 0;
-        } else if (!rock.grazed && p.invuln <= 0
-          && dist < C.PLAYER_RADIUS + rock.radius + C.GRAZE_RADIUS) {
-          rock.grazed = true;
-          events.grazed += 1;
-          this.popup(p.x, p.y - 26, 'GRAZE!', '#7df9ff');
-        }
-      }
-
-      // --- particles and popups age out.
-      for (const part of this.particles) {
-        part.x += part.vx * dt;
-        part.y += part.vy * dt;
-        part.vx *= 0.98;
-        part.vy *= 0.98;
-        part.life -= dt;
-      }
-      this.particles = this.particles.filter((part) => part.life > 0);
-      for (const pop of this.popups) {
-        pop.y -= 34 * dt;
-        pop.life -= dt;
-      }
-      this.popups = this.popups.filter((pop) => pop.life > 0);
-
-      return events;
-    },
+    combo: 1,
+    comboTimer: 0,
+    level: 1,
   };
-  return field;
+
+  function freshShip() {
+    return {
+      x: FIELD_W / 2, y: FIELD_H - 100,
+      vx: 0, vy: 0,
+      heading: -Math.PI / 2,
+      safe: SHIP_TUNING.safeSeconds,
+      cooldown: 0,
+      shielded: false,
+    };
+  }
+
+  function freshStars() {
+    const stars = [];
+    for (let i = 0; i < RULES.backgroundStars; i += 1) {
+      stars.push({
+        x: rng.between(0, FIELD_W),
+        y: rng.between(0, FIELD_H),
+        size: rng.between(0.6, 2.1),
+        twinkle: rng.angle(),
+        drift: rng.between(0.4, 1.8),
+      });
+    }
+    return stars;
+  }
+
+  function outline(radius) {
+    const points = [];
+    const count = 9;
+    for (let i = 0; i < count; i += 1) {
+      points.push(radius * rng.between(0.74, 1.05));
+    }
+    return points;
+  }
+
+  function dropRock(radius, x, y, vx, vy) {
+    world.rocks.push({
+      x, y, vx, vy,
+      r: radius,
+      big: radius >= ROCK_TUNING.splitAt,
+      spin: rng.between(-1.4, 1.4),
+      angle: rng.angle(),
+      outline: outline(radius),
+    });
+  }
+
+  function spawnRock(level) {
+    const edge = rng.whole(0, 3);
+    const speed = rng.between(ROCK_TUNING.slowest, ROCK_TUNING.fastest)
+      * (1 + (level - 1) * 0.08);
+    const big = rng.chance(0.45);
+    const radius = big
+      ? rng.between(ROCK_TUNING.splitAt, ROCK_TUNING.bigRadius)
+      : rng.between(ROCK_TUNING.smallRadius, ROCK_TUNING.splitAt - 1);
+    let x = 0;
+    let y = 0;
+    let vx = 0;
+    let vy = 0;
+    if (edge === 0) {
+      x = rng.between(30, FIELD_W - 30);
+      y = -radius - 4;
+      vx = rng.between(-30, 30);
+      vy = speed;
+    } else if (edge === 1) {
+      x = -radius - 4;
+      y = rng.between(60, FIELD_H - 120);
+      vx = speed;
+      vy = rng.between(-24, 24);
+    } else if (edge === 2) {
+      x = FIELD_W + radius + 4;
+      y = rng.between(60, FIELD_H - 120);
+      vx = -speed;
+      vy = rng.between(-24, 24);
+    } else {
+      x = rng.between(30, FIELD_W - 30);
+      y = FIELD_H + radius + 4;
+      vx = rng.between(-30, 30);
+      vy = -speed;
+    }
+    dropRock(radius, x, y, vx, vy);
+  }
+
+  function spawnOrb() {
+    world.orbs.push({
+      x: rng.between(50, FIELD_W - 50),
+      y: -20,
+      vy: ORB_TUNING.sinkSpeed * rng.between(0.8, 1.3),
+      phase: rng.angle(),
+      wobble: rng.between(0.7, 1.7),
+    });
+  }
+
+  function spawnGift() {
+    world.gifts.push({
+      x: rng.between(60, FIELD_W - 60),
+      y: -20,
+      vy: GIFT_TUNING.sinkSpeed,
+      phase: rng.angle(),
+    });
+  }
+
+  function spark(x, y, color, count, speed) {
+    for (let i = 0; i < count; i += 1) {
+      const a = rng.angle();
+      const v = rng.between(speed * 0.3, speed);
+      world.sparks.push({
+        x, y,
+        vx: Math.cos(a) * v,
+        vy: Math.sin(a) * v,
+        age: 0,
+        maxAge: rng.between(0.35, 0.8),
+        color,
+        size: rng.between(1.5, 4),
+      });
+    }
+  }
+
+  function note(x, y, label, color) {
+    world.notes.push({ x, y, label, color, age: 0 });
+  }
+
+  function reset() {
+    world.ship = freshShip();
+    world.rocks = [];
+    world.bolts = [];
+    world.orbs = [];
+    world.gifts = [];
+    world.sparks = [];
+    world.notes = [];
+    world.stars = freshStars();
+    world.clock = 0;
+    world.rockTimer = 0.4;
+    world.orbTimer = 1.2;
+    world.giftTimer = GIFT_TUNING.spawnGap;
+    world.shake = 0;
+    world.combo = 1;
+    world.comboTimer = 0;
+    world.level = 1;
+    for (let i = 0; i < 5; i += 1) spawnRock(1);
+  }
+
+  // One fixed tick. `drive` carries the frame's input: { steer: {x, y},
+  // firing, pointer: {x, y}, pointerActive }. Returns the events the loop
+  // turns into points and sound.
+  function tick(drive, level) {
+    const events = {
+      fired: false,
+      rocksPopped: 0,
+      bigPopped: 0,
+      orbsTaken: 0,
+      giftTaken: false,
+      hurt: false,
+      shieldSaved: false,
+    };
+    const ship = world.ship;
+    world.clock += TICK;
+    world.level = level;
+    if (world.shake > 0) world.shake = Math.max(0, world.shake - TICK);
+    if (world.comboTimer > 0) {
+      world.comboTimer -= TICK;
+      if (world.comboTimer <= 0) world.combo = 1;
+    }
+
+    // --- the ship: thrust from keys, or chase the pointer while it is held.
+    let ax = drive.steer.x * SHIP_TUNING.accel;
+    let ay = drive.steer.y * SHIP_TUNING.accel;
+    if (ax === 0 && ay === 0 && drive.pointerActive) {
+      const dx = drive.pointer.x - ship.x;
+      const dy = drive.pointer.y - ship.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > 10) {
+        const pull = Math.min(1, dist / 130) * SHIP_TUNING.accel;
+        ax = (dx / dist) * pull;
+        ay = (dy / dist) * pull;
+      }
+    }
+    ship.vx += ax * TICK;
+    ship.vy += ay * TICK;
+    const drag = Math.max(0, 1 - SHIP_TUNING.dragPerSecond * TICK);
+    ship.vx *= drag;
+    ship.vy *= drag;
+    const speed = Math.sqrt(ship.vx * ship.vx + ship.vy * ship.vy);
+    if (speed > SHIP_TUNING.topSpeed) {
+      ship.vx = (ship.vx / speed) * SHIP_TUNING.topSpeed;
+      ship.vy = (ship.vy / speed) * SHIP_TUNING.topSpeed;
+    }
+    ship.x += ship.vx * TICK;
+    ship.y += ship.vy * TICK;
+    if (ship.x < SHIP_TUNING.radius) { ship.x = SHIP_TUNING.radius; ship.vx = 0; }
+    if (ship.x > FIELD_W - SHIP_TUNING.radius) { ship.x = FIELD_W - SHIP_TUNING.radius; ship.vx = 0; }
+    if (ship.y < SHIP_TUNING.radius) { ship.y = SHIP_TUNING.radius; ship.vy = 0; }
+    if (ship.y > FIELD_H - SHIP_TUNING.radius) { ship.y = FIELD_H - SHIP_TUNING.radius; ship.vy = 0; }
+    if (speed > 25) ship.heading = Math.atan2(ship.vy, ship.vx);
+    if (ship.safe > 0) ship.safe -= TICK;
+    if (ship.cooldown > 0) ship.cooldown -= TICK;
+
+    // --- firing: a bolt from the nose, along the heading.
+    if (drive.firing && ship.cooldown <= 0) {
+      ship.cooldown = SHIP_TUNING.fireGap;
+      const nx = Math.cos(ship.heading);
+      const ny = Math.sin(ship.heading);
+      world.bolts.push({
+        x: ship.x + nx * (SHIP_TUNING.radius + 6),
+        y: ship.y + ny * (SHIP_TUNING.radius + 6),
+        vx: nx * SHIP_TUNING.boltSpeed + ship.vx * 0.4,
+        vy: ny * SHIP_TUNING.boltSpeed + ship.vy * 0.4,
+        age: 0,
+      });
+      events.fired = true;
+    }
+
+    // --- spawning on their own clocks, quickening as the level rises.
+    world.rockTimer -= TICK;
+    if (world.rockTimer <= 0 && world.rocks.length < 26) {
+      spawnRock(level);
+      const gap = Math.max(
+        ROCK_TUNING.spawnGapFloor,
+        ROCK_TUNING.spawnGap - (level - 1) * 0.07,
+      );
+      world.rockTimer = gap * rng.between(0.7, 1.3);
+    }
+    world.orbTimer -= TICK;
+    if (world.orbTimer <= 0) {
+      spawnOrb();
+      world.orbTimer = ORB_TUNING.spawnGap * rng.between(0.8, 1.25);
+    }
+    world.giftTimer -= TICK;
+    if (world.giftTimer <= 0) {
+      spawnGift();
+      world.giftTimer = GIFT_TUNING.spawnGap;
+    }
+
+    // --- bolts fly straight and die off-screen.
+    for (const bolt of world.bolts) {
+      bolt.x += bolt.vx * TICK;
+      bolt.y += bolt.vy * TICK;
+      bolt.age += TICK;
+    }
+    world.bolts = world.bolts.filter((b) => b.age < BOLT_TUNING.maxAge
+      && b.x > -20 && b.x < FIELD_W + 20 && b.y > -20 && b.y < FIELD_H + 20);
+
+    // --- rocks drift and tumble; a bolt breaks one, big ones split in two.
+    for (const rock of world.rocks) {
+      rock.x += rock.vx * TICK;
+      rock.y += rock.vy * TICK;
+      rock.angle += rock.spin * TICK;
+    }
+    world.rocks = world.rocks.filter((r) => r.x > -90 && r.x < FIELD_W + 90
+      && r.y > -90 && r.y < FIELD_H + 90);
+    for (let i = world.bolts.length - 1; i >= 0; i -= 1) {
+      const bolt = world.bolts[i];
+      let hitRock = -1;
+      for (let j = 0; j < world.rocks.length; j += 1) {
+        if (circleHit(bolt.x, bolt.y, BOLT_TUNING.radius, world.rocks[j].x, world.rocks[j].y, world.rocks[j].r)) {
+          hitRock = j;
+          break;
+        }
+      }
+      if (hitRock === -1) continue;
+      const rock = world.rocks[hitRock];
+      world.rocks.splice(hitRock, 1);
+      world.bolts.splice(i, 1);
+      spark(rock.x, rock.y, '#ffb3c0', RULES.sparksPerBurst, 230);
+      if (rock.big) {
+        events.bigPopped += 1;
+        note(rock.x, rock.y, `+${ROCK_TUNING.bigPoints}`, '#ffd76a');
+        for (let k = 0; k < 2; k += 1) {
+          const a = rng.angle();
+          dropRock(
+            rock.r * 0.55,
+            rock.x, rock.y,
+            Math.cos(a) * rng.between(60, 130),
+            Math.sin(a) * rng.between(60, 130),
+          );
+        }
+      } else {
+        events.rocksPopped += 1;
+        note(rock.x, rock.y, `+${ROCK_TUNING.smallPoints}`, '#ffd76a');
+      }
+    }
+
+    // --- orbs sink and bob; sweeping one up pays base points times the combo.
+    for (const orb of world.orbs) {
+      orb.y += orb.vy * TICK;
+      orb.phase += orb.wobble * TICK;
+    }
+    world.orbs = world.orbs.filter((o) => o.y < FIELD_H + 30);
+    for (let i = world.orbs.length - 1; i >= 0; i -= 1) {
+      const orb = world.orbs[i];
+      const bobY = orb.y + Math.sin(orb.phase) * 7;
+      if (!circleHit(ship.x, ship.y, SHIP_TUNING.radius, orb.x, bobY, ORB_TUNING.radius + 5)) continue;
+      world.orbs.splice(i, 1);
+      events.orbsTaken += 1;
+      world.combo = Math.min(ORB_TUNING.comboCeiling, world.combo + 1);
+      world.comboTimer = 4;
+      spark(orb.x, bobY, '#7dffce', 12, 150);
+      note(orb.x, bobY - 14, `+${ORB_TUNING.basePoints * world.combo}`, '#7dffce');
+    }
+
+    // --- shield cells drift down; one free hit each, and they stack to one.
+    for (const gift of world.gifts) {
+      gift.y += gift.vy * TICK;
+      gift.phase += TICK * 1.4;
+    }
+    world.gifts = world.gifts.filter((g) => g.y < FIELD_H + 30);
+    for (let i = world.gifts.length - 1; i >= 0; i -= 1) {
+      const gift = world.gifts[i];
+      if (!circleHit(ship.x, ship.y, SHIP_TUNING.radius, gift.x, gift.y, GIFT_TUNING.radius + 5)) continue;
+      world.gifts.splice(i, 1);
+      events.giftTaken = true;
+      ship.shielded = true;
+      spark(gift.x, gift.y, '#7db4ff', 16, 170);
+      note(gift.x, gift.y - 14, 'SHIELD', '#7db4ff');
+    }
+
+    // --- a rock touching the ship costs a life, unless the shield eats it.
+    if (ship.safe <= 0) {
+      for (const rock of world.rocks) {
+        if (!circleHit(ship.x, ship.y, SHIP_TUNING.radius - 2, rock.x, rock.y, rock.r - 2)) continue;
+        if (ship.shielded) {
+          ship.shielded = false;
+          ship.safe = SHIP_TUNING.safeSeconds;
+          world.shake = 0.3;
+          spark(ship.x, ship.y, '#7db4ff', RULES.sparksPerBurst, 260);
+          events.shieldSaved = true;
+        } else {
+          world.shake = 0.4;
+          spark(ship.x, ship.y, '#ff5d73', RULES.sparksPerBurst + 8, 280);
+          ship.x = FIELD_W / 2;
+          ship.y = FIELD_H - 100;
+          ship.vx = 0;
+          ship.vy = 0;
+          ship.safe = SHIP_TUNING.safeSeconds;
+          world.combo = 1;
+          world.comboTimer = 0;
+          events.hurt = true;
+        }
+        break;
+      }
+    }
+
+    // --- sparks and notes fade away.
+    for (const s of world.sparks) {
+      s.x += s.vx * TICK;
+      s.y += s.vy * TICK;
+      s.vx *= 0.985;
+      s.vy *= 0.985;
+      s.age += TICK;
+    }
+    world.sparks = world.sparks.filter((s) => s.age < s.maxAge);
+    for (const n of world.notes) {
+      n.y -= 30 * TICK;
+      n.age += TICK;
+    }
+    world.notes = world.notes.filter((n) => n.age < 1);
+
+    return events;
+  }
+
+  return { reset, tick, world, spark, note };
 }

@@ -1,90 +1,107 @@
-// Aurora Drift — keyboard, mouse and touch input. The game reads only this
-// module's snapshot each frame: which directions are held, where the pointer
-// is, and which actions were just pressed (edge-triggered, consumed by the
-// caller so one press never fires twice).
+// Controls for Aurora Drift: keyboard (arrows or WASD to thrust, Space to
+// fire, Enter to start, P to pause, M to mute, R to restart) plus pointer.
+// The pointer steers by dragging: hold and the ship chases your finger or
+// mouse, and holding also fires. Every press is edge-triggered — the game
+// consumes it once through consume(), so a single tap never double-fires.
 
-export function makeInput(canvas) {
-  const keys = new Set();
-  const pressed = new Set();
-  const pointer = { x: 0, y: 0, active: false, down: false, clicked: false };
-  let hadPointer = false;
+const MOVE_CODES = {
+  ArrowUp: 'north', KeyW: 'north',
+  ArrowDown: 'south', KeyS: 'south',
+  ArrowLeft: 'west', KeyA: 'west',
+  ArrowRight: 'east', KeyD: 'east',
+};
+const FIRE_CODES = { Space: 'fire', KeyZ: 'fire', KeyJ: 'fire' };
+const PRESS_CODES = {
+  Enter: 'confirm', KeyR: 'restart', KeyP: 'pause', KeyM: 'mute',
+};
 
-  const ACTION_KEYS = {
-    ArrowUp: 'up', KeyW: 'up',
-    ArrowDown: 'down', KeyS: 'down',
-    ArrowLeft: 'left', KeyA: 'left',
-    ArrowRight: 'right', KeyD: 'right',
-    Space: 'dash',
-    Enter: 'start',
-    KeyR: 'restart',
-    KeyP: 'pause',
-    KeyM: 'mute',
-  };
+export function createControls(canvas) {
+  const held = new Set();
+  const edges = new Set();
+  const pointer = { x: 0, y: 0, down: false, tapped: false, seen: false };
 
-  function onKeyDown(event) {
-    const action = ACTION_KEYS[event.code];
-    if (!action) return;
-    event.preventDefault();
-    if (!event.repeat) pressed.add(action);
-    keys.add(action);
+  function trackPointer(event) {
+    const box = canvas.getBoundingClientRect();
+    pointer.x = ((event.clientX - box.left) * canvas.width) / Math.max(1, box.width);
+    pointer.y = ((event.clientY - box.top) * canvas.height) / Math.max(1, box.height);
+    pointer.seen = true;
   }
-  function onKeyUp(event) {
-    const action = ACTION_KEYS[event.code];
-    if (action) keys.delete(action);
+
+  function onDown(event) {
+    const move = MOVE_CODES[event.code];
+    if (move) {
+      if (!event.repeat) edges.add(move);
+      held.add(move);
+      event.preventDefault();
+      return;
+    }
+    if (FIRE_CODES[event.code]) {
+      held.add('fire');
+      edges.add('fire');
+      event.preventDefault();
+      return;
+    }
+    const press = PRESS_CODES[event.code];
+    if (press) {
+      if (!event.repeat) edges.add(press);
+      event.preventDefault();
+    }
   }
-  function onPointerMove(event) {
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    pointer.x = (event.clientX - rect.left) * scaleX;
-    pointer.y = (event.clientY - rect.top) * scaleY;
-    pointer.active = true;
-    hadPointer = true;
+
+  function onUp(event) {
+    const move = MOVE_CODES[event.code];
+    if (move) held.delete(move);
+    if (FIRE_CODES[event.code]) held.delete('fire');
   }
+
   function onPointerDown(event) {
-    onPointerMove(event);
+    trackPointer(event);
     pointer.down = true;
-    pointer.clicked = true;
+    pointer.tapped = true;
+    event.preventDefault();
   }
+
+  function onPointerMove(event) {
+    if (pointer.down) trackPointer(event);
+  }
+
   function onPointerUp() {
     pointer.down = false;
   }
 
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  canvas.addEventListener('pointermove', onPointerMove);
+  window.addEventListener('keydown', onDown);
+  window.addEventListener('keyup', onUp);
   canvas.addEventListener('pointerdown', onPointerDown);
+  canvas.addEventListener('pointermove', onPointerMove);
   window.addEventListener('pointerup', onPointerUp);
   canvas.addEventListener('contextmenu', (event) => event.preventDefault());
 
   return {
-    // Steering vector from held keys, normalised (-1..1 on each axis).
-    steer() {
-      const x = (keys.has('right') ? 1 : 0) - (keys.has('left') ? 1 : 0);
-      const y = (keys.has('down') ? 1 : 0) - (keys.has('up') ? 1 : 0);
-      const len = Math.hypot(x, y);
-      return len > 0 ? { x: x / len, y: y / len } : { x: 0, y: 0 };
+    pointer,
+    // Steering as a unit vector (or zero when nothing is held).
+    vector() {
+      const x = (held.has('east') ? 1 : 0) - (held.has('west') ? 1 : 0);
+      const y = (held.has('south') ? 1 : 0) - (held.has('north') ? 1 : 0);
+      const length = Math.sqrt(x * x + y * y);
+      if (length === 0) return { x: 0, y: 0 };
+      return { x: x / length, y: y / length };
     },
-    get pointer() {
-      return pointer;
+    firing() {
+      return held.has('fire') || pointer.down;
     },
-    get usingPointer() {
-      return hadPointer && pointer.active;
+    isDown(name) {
+      return held.has(name);
     },
-    // True while the key/action is held down.
-    held(action) {
-      return keys.has(action);
-    },
-    // True once for the frame just after the press; call take() to consume.
-    take(action) {
-      if (!pressed.has(action)) return false;
-      pressed.delete(action);
+    // Take one edge press if it happened since the last frame.
+    consume(name) {
+      if (!edges.has(name)) return false;
+      edges.delete(name);
       return true;
     },
-    // Clear edge presses (called at the end of each frame).
-    endFrame() {
-      pressed.clear();
-      pointer.clicked = false;
+    // Drop all pending edge presses; call once per frame after reading them.
+    flush() {
+      edges.clear();
+      pointer.tapped = false;
     },
   };
 }

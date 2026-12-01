@@ -1,255 +1,216 @@
-// Aurora Drift — the game loop and state machine. One fixed-step simulation
-// (1/60s ticks) driven by the seeded field, so the same inputs replay the
-// same game. States: title (with a live autopilot demo behind it), playing,
-// paused, gameover. Instant restart from game over with R or a click.
+// Aurora Drift — the loop and the state machine. Fixed 1/60 s ticks, a
+// title screen over a live belt, play, pause and game over. The ship's score
+// lives here; the world owns everything that moves.
+//
+// ?shot=start|play|end (with &seed=N) stages that scene instead of playing,
+// paints it twice and sets window.__shotReady, so a screenshot always shows
+// the same frame for the same seed.
 
-import { CONFIG as C } from './config.js';
-import { makeRng } from './rng.js';
-import { makeInput } from './input.js';
-import { makeAudio } from './audio.js';
-import { makeField } from './field.js';
-import { makeRenderer } from './render.js';
+import { TICK, BEST_STORAGE_KEY, ROCK_TUNING, ORB_TUNING, RULES } from './config.js';
+import { createRng } from './rng.js';
+import { createControls } from './input.js';
+import { createSound } from './audio.js';
+import { createWorld } from './field.js';
+import { createPainter } from './render.js';
+import { stageScene } from './shots.js';
 
-const canvas = document.getElementById('game');
-const input = makeInput(canvas);
-const audio = makeAudio();
-const rng = makeRng(C.SEED);
-const field = makeField(rng);
-const renderer = makeRenderer(canvas, makeRng(C.SEED + 7));
+const MAX_CATCH_UP = 0.25;
 
-// Screenshot/attract helper: ?scene=title|game|over starts the game in that
-// state with the fixed seed, so the same scene always renders the same way.
-// A scene run is frozen after its boot steps: no wall-clock ticks, so the
-// frame is byte-identical every time it is rendered.
-const params = new URLSearchParams(window.location.search);
-const sceneParam = params.get('scene');
-const frozenScene = sceneParam !== null;
-const autoplay = params.get('autoplay') === '1' || sceneParam !== null;
+export function boot(windowRef, documentRef) {
+  const params = new URLSearchParams(windowRef.location.search);
+  const shotName = params.get('shot');
+  const seedText = Number.parseInt(params.get('seed') ?? '', 10);
+  const seed = Number.isInteger(seedText) ? seedText : Math.floor(Math.random() * 4294967296);
 
-const BEST_KEY = 'aurora-drift-best';
-let best = 0;
-try {
-  best = Number(window.localStorage.getItem(BEST_KEY) || 0) || 0;
-} catch {
-  best = 0;
-}
+  const canvas = documentRef.getElementById('game');
+  const status = documentRef.getElementById('status');
+  const controls = createControls(canvas);
+  const sound = createSound();
+  const worldApi = createWorld(createRng(seed));
+  const world = worldApi.world;
+  const painter = createPainter(canvas);
 
-const state = {
-  mode: 'title',
-  score: 0,
-  lives: C.PLAYER_LIVES,
-  wave: 1,
-  chain: 1,
-  chainTimer: 0,
-  deathReason: '',
-  time: 0,
-  best,
-  get dashReady() {
-    return field.player ? field.player.dashCooldown <= 0 : true;
-  },
-  get dashFraction() {
-    if (!field.player) return 1;
-    const cd = C.DASH_COOLDOWN_SECONDS;
-    return Math.min(1, 1 - field.player.dashCooldown / cd);
-  },
-};
+  const run = {
+    screen: 'title',
+    score: 0,
+    lives: RULES.startLives,
+    level: 1,
+    best: 0,
+    muted: false,
+    reason: '',
+    time: 0,
+  };
 
-function saveBest() {
-  if (state.score > state.best) {
-    state.best = state.score;
+  try {
+    run.best = Number.parseInt(windowRef.localStorage.getItem(BEST_STORAGE_KEY) ?? '0', 10) || 0;
+  } catch {
+    run.best = 0;
+  }
+
+  function keepBest() {
+    if (run.score <= run.best) return;
+    run.best = run.score;
     try {
-      window.localStorage.setItem(BEST_KEY, String(state.best));
+      windowRef.localStorage.setItem(BEST_STORAGE_KEY, String(run.best));
     } catch {
       // Best score is a nicety, never a failure.
     }
   }
-}
 
-function startGame() {
-  field.reset();
-  state.score = 0;
-  state.lives = C.PLAYER_LIVES;
-  state.wave = 1;
-  state.chain = 1;
-  state.chainTimer = 0;
-  state.deathReason = '';
-  state.mode = 'playing';
-  audio.unlock(1);
-}
+  function say(message) {
+    if (status) status.textContent = message;
+  }
 
-// The autopilot flies the title-screen demo (and ?autoplay=1 runs): steer
-// toward the nearest mote, veer off a rock that gets too close, dash when
-// boxed in. Deliberately imperfect, so a demo run eventually ends.
-function autopilot() {
-  const p = field.player;
-  if (!p) return { steer: { x: 0, y: 0 }, dash: false };
-  let target = null;
-  let targetDist = Infinity;
-  for (const mote of field.motes) {
-    const d = Math.hypot(mote.x - p.x, mote.y - p.y);
-    if (d < targetDist) {
-      targetDist = d;
-      target = mote;
+  function launch() {
+    worldApi.reset();
+    run.score = 0;
+    run.lives = RULES.startLives;
+    run.level = 1;
+    run.reason = '';
+    run.screen = 'play';
+    sound.wake();
+    say(`Flying. ${RULES.startLives} lives. Blast rocks, catch orbs.`);
+  }
+
+  function finish(reason) {
+    run.screen = 'over';
+    run.reason = reason;
+    keepBest();
+    sound.over();
+    say(`Game over. ${reason} Final score ${run.score}. Best ${run.best}.`);
+  }
+
+  function bank(events) {
+    if (events.fired) sound.shoot();
+    if (events.bigPopped > 0) {
+      run.score += events.bigPopped * ROCK_TUNING.bigPoints;
+      sound.burst(true);
     }
-  }
-  let x = 0;
-  let y = 0;
-  if (target) {
-    x = (target.x - p.x) / Math.max(1, targetDist);
-    y = (target.y - p.y) / Math.max(1, targetDist);
-  }
-  let dash = false;
-  for (const rock of field.rocks) {
-    const dx = p.x - rock.x;
-    const dy = p.y - rock.y;
-    const d = Math.hypot(dx, dy);
-    if (d < 110) {
-      x += (dx / d) * (1.6 - d / 110);
-      y += (dy / d) * (1.6 - d / 110);
-      if (d < 62) dash = true;
+    if (events.rocksPopped > 0) {
+      run.score += events.rocksPopped * ROCK_TUNING.smallPoints;
+      sound.burst(false);
     }
-  }
-  const len = Math.hypot(x, y);
-  if (len > 1) {
-    x /= len;
-    y /= len;
-  }
-  return { steer: { x, y }, dash };
-}
-
-function applyEvents(events) {
-  if (events.dash) audio.dash();
-  if (events.picked > 0) {
-    for (let i = 0; i < events.picked; i++) {
-      state.score += C.MOTE_SCORE * state.chain;
-      state.chain = Math.min(C.CHAIN_MAX, state.chain + 1);
+    if (events.orbsTaken > 0) {
+      run.score += events.orbsTaken * ORB_TUNING.basePoints * world.combo;
+      sound.orb(world.combo);
     }
-    state.chainTimer = C.CHAIN_WINDOW_SECONDS;
-    audio.pickup(state.chain);
-  }
-  if (events.grazed > 0) {
-    state.score += C.GRAZE_SCORE * events.grazed * state.chain;
-    audio.graze();
-  }
-  if (events.waveClear) {
-    state.score += C.WAVE_CLEAR_BONUS;
-    state.wave = field.wave;
-    audio.waveClear();
-  }
-  if (events.hit) {
-    state.lives -= 1;
-    state.chain = 1;
-    state.chainTimer = 0;
-    audio.hit();
-    if (state.lives <= 0) {
-      state.deathReason = 'Shattered by a gloom rock on wave ' + state.wave + '.';
-      state.mode = 'gameover';
-      saveBest();
-      audio.gameOver();
+    if (events.giftTaken) sound.shield();
+    if (events.shieldSaved) {
+      sound.hurt();
+      say('Shield saved you.');
     }
-  }
-}
-
-function stepPlaying() {
-  // Chain decays if no mote is caught in the window.
-  if (state.chainTimer > 0) {
-    state.chainTimer -= 1 / 60;
-    if (state.chainTimer <= 0) state.chain = 1;
-  }
-
-  let steer;
-  let dashPressed;
-  if (autoplay && state.mode === 'playing' && sceneParam !== 'game') {
-    const pilot = autopilot();
-    steer = pilot.steer;
-    dashPressed = pilot.dash && field.player.dashCooldown <= 0;
-  } else {
-    steer = input.steer();
-    dashPressed = input.take('dash') || input.pointer.clicked;
-  }
-
-  const events = field.step(
-    steer,
-    input.pointer,
-    input.usingPointer && !autoplay,
-    dashPressed,
-  );
-  state.wave = field.wave;
-  applyEvents(events);
-  state.time += 1 / 60;
-}
-
-// Title screen: run the field behind the panel so the demo is alive.
-function stepTitle() {
-  const pilot = autopilot();
-  const events = field.step(pilot.steer, input.pointer, false, pilot.dash && field.player.dashCooldown <= 0);
-  state.time += 1 / 60;
-  if (events.hit) {
-    // The demo never ends a life: reset the field instead of dying.
-    field.reset();
-  }
-  if (input.take('start') || input.pointer.clicked) {
-    startGame();
-  }
-}
-
-// Fixed-step loop: accumulate real time, run 1/60s ticks, render once.
-let last = performance.now();
-let accumulator = 0;
-function frame(now) {
-  const elapsed = Math.min(0.1, (now - last) / 1000);
-  last = now;
-  accumulator += elapsed;
-
-  if (input.take('mute')) audio.setMuted(!audio.isMuted);
-  if (state.mode === 'playing' && input.take('pause')) {
-    state.mode = 'paused';
-  } else if (state.mode === 'paused' && input.take('pause')) {
-    state.mode = 'playing';
-  }
-
-  while (accumulator >= 1 / 60 && !frozenScene) {
-    accumulator -= 1 / 60;
-    if (state.mode === 'title') stepTitle();
-    else if (state.mode === 'playing') stepPlaying();
-    else if (state.mode === 'gameover') {
-      if (input.take('restart') || input.take('start') || input.pointer.clicked) {
-        startGame();
+    if (events.hurt) {
+      run.lives -= 1;
+      sound.hurt();
+      if (run.lives <= 0) {
+        finish('The belt finally caught you.');
+        return;
       }
+      say(run.lives === 1 ? 'Hit. One life left.' : `Hit. ${run.lives} lives left.`);
+    }
+    const level = 1 + Math.floor(run.score / RULES.pointsPerLevel);
+    if (level > run.level) {
+      run.level = level;
+      sound.level();
+      say(`Level ${level}. The belt thickens.`);
     }
   }
 
-  renderer.draw({ ...state, field, time: state.time });
-  input.endFrame();
-  requestAnimationFrame(frame);
+  function drive() {
+    return {
+      steer: controls.vector(),
+      firing: controls.firing(),
+      pointer: controls.pointer,
+      pointerActive: controls.pointer.down,
+    };
+  }
+
+  function tickPlay() {
+    bank(worldApi.tick(drive(), run.level));
+    run.time += TICK;
+  }
+
+  function tickTitle() {
+    // The belt drifts behind the title; hits there cost nothing.
+    worldApi.tick(
+      { steer: { x: 0, y: 0 }, firing: false, pointer: controls.pointer, pointerActive: false },
+      1,
+    );
+    run.time += TICK;
+    if (controls.consume('confirm') || controls.pointer.tapped) launch();
+  }
+
+  if (shotName) {
+    const scene = stageScene(shotName, worldApi);
+    run.screen = scene.screen;
+    run.score = scene.score;
+    run.level = scene.level;
+    run.lives = scene.lives;
+    run.best = Math.max(run.best, scene.score);
+    if (scene.screen === 'over') run.reason = 'The belt finally caught you.';
+    let painted = 0;
+    const paint = () => {
+      painter.paint({ world, time: run.time, ...run });
+      painted += 1;
+      if (painted < 2) windowRef.requestAnimationFrame(paint);
+      else windowRef.__shotReady = true;
+    };
+    windowRef.requestAnimationFrame(paint);
+    return { run, world };
+  }
+
+  worldApi.reset();
+  say('Aurora Drift. Press Enter or click to launch.');
+  let last = windowRef.performance.now();
+  let backlog = 0;
+
+  function frame(now) {
+    windowRef.requestAnimationFrame(frame);
+    backlog += Math.min((now - last) / 1000, MAX_CATCH_UP);
+    last = now;
+
+    if (controls.consume('mute')) {
+      run.muted = !run.muted;
+      sound.setSilenced(run.muted);
+      say(run.muted ? 'Muted.' : 'Sound on.');
+    }
+
+    if (run.screen === 'play' && controls.consume('pause')) {
+      run.screen = 'paused';
+      say('Paused.');
+    } else if (run.screen === 'paused' && controls.consume('pause')) {
+      run.screen = 'play';
+      say('Flying.');
+    }
+
+    while (backlog >= TICK) {
+      backlog -= TICK;
+      if (run.screen === 'title') tickTitle();
+      else if (run.screen === 'play') tickPlay();
+      else if (run.screen === 'over') {
+        if (controls.consume('restart') || controls.consume('confirm') || controls.pointer.tapped) launch();
+      } else {
+        break;
+      }
+      if (run.screen === 'paused') break;
+    }
+    if (run.screen === 'paused') backlog = 0;
+
+    painter.paint({ world, time: run.time, ...run });
+    controls.flush();
+  }
+
+  documentRef.addEventListener('visibilitychange', () => {
+    if (documentRef.hidden && run.screen === 'play') {
+      run.screen = 'paused';
+      say('Paused.');
+    }
+  });
+
+  windowRef.requestAnimationFrame(frame);
+  return { run, world };
 }
 
-// Boot: a fresh field for the title demo, then the requested scene.
-field.reset();
-if (sceneParam === 'game') {
-  startGame();
-  // Jump into a lively mid-wave-2 moment for a representative screenshot.
-  field.wave = 2;
-  state.wave = 2;
-  state.score = 1250;
-  state.chain = 3;
-  state.chainTimer = C.CHAIN_WINDOW_SECONDS;
-  field.waveMotesCollected = 5;
-  for (let i = 0; i < 40; i++) {
-    const pilot = autopilot();
-    field.step(pilot.steer, input.pointer, false, false);
-  }
-  // The frozen frame is rendered at time 0, where the blink would hide the
-  // skiff for the whole of its leftover respawn invulnerability: clear it so
-  // the cover shows the ship.
-  field.player.invuln = 0;
-} else if (sceneParam === 'over') {
-  startGame();
-  state.score = 1840;
-  state.wave = 3;
-  state.lives = 0;
-  state.deathReason = 'Shattered by a gloom rock on wave 3.';
-  state.mode = 'gameover';
-  saveBest();
+if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+  boot(window, document);
 }
-requestAnimationFrame(frame);
