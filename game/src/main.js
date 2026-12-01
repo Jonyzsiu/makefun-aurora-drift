@@ -118,6 +118,7 @@ function autopilot() {
 }
 
 function applyEvents(events) {
+  if (events.dash) audio.dash();
   if (events.picked > 0) {
     for (let i = 0; i < events.picked; i++) {
       state.score += C.MOTE_SCORE * state.chain;
@@ -181,9 +182,9 @@ function stepPlaying() {
 // Title screen: run the field behind the panel so the demo is alive.
 function stepTitle() {
   const pilot = autopilot();
-  field.step(pilot.steer, input.pointer, false, pilot.dash && field.player.dashCooldown <= 0);
+  const events = field.step(pilot.steer, input.pointer, false, pilot.dash && field.player.dashCooldown <= 0);
   state.time += 1 / 60;
-  if (field.player && field.player.invuln > 0) {
+  if (events.hit) {
     // The demo never ends a life: reset the field instead of dying.
     field.reset();
   }
@@ -238,6 +239,10 @@ if (sceneParam === 'game') {
     const pilot = autopilot();
     field.step(pilot.steer, input.pointer, false, false);
   }
+  // The frozen frame is rendered at time 0, where the blink would hide the
+  // skiff for the whole of its leftover respawn invulnerability: clear it so
+  // the cover shows the ship.
+  field.player.invuln = 0;
 } else if (sceneParam === 'over') {
   startGame();
   state.score = 1840;

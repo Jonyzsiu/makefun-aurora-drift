@@ -99,10 +99,10 @@ export function makeField(rng) {
     },
 
     // One fixed tick of the world. Returns events the main loop turns into
-    // score, sound and state changes: { picked, grazed, hit, waveClear }.
+    // score, sound and state changes: { picked, grazed, hit, waveClear, dash }.
     step(steer, pointer, pointerActive, dashPressed) {
       const dt = 1 / 60;
-      const events = { picked: 0, grazed: 0, hit: false, waveClear: false };
+      const events = { picked: 0, grazed: 0, hit: false, waveClear: false, dash: false };
       const p = this.player;
       this.time += dt;
       if (this.shake > 0) this.shake = Math.max(0, this.shake - dt);
@@ -139,6 +139,7 @@ export function makeField(rng) {
         p.dashCooldown = C.DASH_COOLDOWN_SECONDS + C.DASH_SECONDS;
         p.invuln = Math.max(p.invuln, C.DASH_INVULN_SECONDS);
         this.burst(p.x, p.y, '#7df9ff', 10, 120);
+        events.dash = true;
       }
       if (p.dashCooldown > 0) p.dashCooldown -= dt;
 
